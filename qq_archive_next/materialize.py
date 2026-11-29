@@ -266,12 +266,34 @@ def guarded_refresh(source,wal_path,wrapper,salt,identity,shm_identity,witness,d
                 block=main.read(size)
                 if len(block)!=size or hashlib.sha256(block).digest()!=expected:
                     raise AuthenticationError('main changed during guarded capture')
-        verify_main(source,cut,wrapper,mtime=True)
         verify_live_prefix(wal_path,wal,cancelled=check)
         if source_wal is not None:
             verify_epoch(wal_path,source_wal)
+        # Windows can publish a delayed last-write time after the writer's
+        # bytes are already visible. Reprove the complete main once instead of
+        # treating metadata drift as evidence that the staged bytes changed.
+        confirmed=verify_main(source,cut,wrapper)
+        timestamp_rechecked=confirmed[3]!=cut[3]
+        if timestamp_rechecked:
+            with source.open('rb',buffering=0) as main:
+                reread=hashlib.sha256()
+                remaining=confirmed[2]
+                while remaining:
+                    check()
+                    size=min(remaining,MAIN_BLOCK)
+                    block=main.read(size)
+                    if len(block)!=size:
+                        raise AuthenticationError('main database resized during guarded timestamp recheck')
+                    reread.update(block)
+                    remaining-=size
+                if reread.digest()!=digest.digest():
+                    raise AuthenticationError('main database changed during guarded timestamp recheck')
+            verify_live_prefix(wal_path,wal,cancelled=check)
+            if source_wal is not None:
+                verify_epoch(wal_path,source_wal)
+            verify_main(source,confirmed,wrapper,mtime=True)
         check()
-        return wal,cut,digest.hexdigest(),repairs,added,guard
+        return wal,confirmed,digest.hexdigest(),repairs,added,guard,timestamp_rechecked
     finally:
         guard.release()
 
@@ -340,6 +362,7 @@ def _update(source,view,password,resources,*,fault,cancelled,deep):
     repairs=None
     repair_bytes=0
     refresh_guard=None
+    timestamp_rechecked=False
 
     def mark():
         nonlocal marked
@@ -421,7 +444,7 @@ def _update(source,view,password,resources,*,fault,cancelled,deep):
                 if shm_identity is None:
                     raise AuthenticationError('main or WAL changed during capture without a checkpoint guard')
                 if wal is not None:wal.close()
-                wal,verified_main,before,repairs,repair_bytes,refresh_guard=guarded_refresh(
+                wal,verified_main,before,repairs,repair_bytes,refresh_guard,timestamp_rechecked=guarded_refresh(
                     source,wal_path,wrapper,salt,identity,shm_identity,witness,view.parent,resources,cancelled)
                 second_sha=before
                 base_pages=(verified_main[2]-WRAPPER)//PAGE
@@ -611,6 +634,7 @@ def _update(source,view,password,resources,*,fault,cancelled,deep):
                 'baseline_proof_bytes':(identity[2]-WRAPPER)//PAGE*32,'wal_prefix_bytes':wal.prefix_bytes,
                 'staged_main_bytes':main_snapshot_bytes,
                 'repair_bytes':repair_bytes,
+                'main_timestamp_rechecked':timestamp_rechecked,
                 'wal_overlay_spilled':overlay.connection is not None,
                 'row_windows':row_windows,
                 'validation':'sqlite_quick_check' if must_deep else 'authenticated_delta',

@@ -6,7 +6,7 @@ Windows QQ 聊天归档工具：本地持续采集、历史记录统一浏览、
 
 ## 下载与首次使用
 
-从 [v1.1.2 Release](https://github.com/lin522026298/QQArchiveNext/releases/tag/v1.1.2) 下载 **QQArchiveNext-1.1.2-Windows-x64.zip** 和 SHA256SUMS.txt，核对 SHA-256 后完整解压。需要 Windows x64、.NET Framework 4.8 和 Microsoft WebView2 Runtime；运行便携程序不需要安装 Python。
+从 [v1.1.3 Release](https://github.com/lin522026298/QQArchiveNext/releases/tag/v1.1.3) 下载 **QQArchiveNext-1.1.3-Windows-x64.zip** 和 SHA256SUMS.txt，核对 SHA-256 后完整解压。需要 Windows x64、.NET Framework 4.8 和 Microsoft WebView2 Runtime；运行便携程序不需要安装 Python。
 
 **程序包不含任何聊天、账号数据或源密钥。** 双击 QQArchiveNext.exe，可选择已有档案或自己的完整迁移包。已有迁移包的 Start.cmd 可打开图形验证、恢复助手。恢复写新目录，默认执行完整文件和记录校验。
 
@@ -48,3 +48,7 @@ GPL-3.0。第三方许可和对应源码随包保留，详见 [第三方来源](
 ## 1.1.2 大账号采集
 
 缩短读取保护的持有时间，将可在稳定截面外完成的核验移到保护外。保留 30 秒保护上限和一致性检查，超时会安全退出，已成功归档的数据仍可使用。源库频繁变化时仍可能重试。现有档案和备份格式沿用。
+
+## 1.1.3 采集收尾校验
+
+主库修改时间发生变化时，在同一个 30 秒保护预算内流式复核完整主库字节和 WAL，再确认来源状态稳定。只有全部复核通过才提交，内容变化、持续变化和超限仍会安全退出。现有档案可直接使用。

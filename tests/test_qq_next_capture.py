@@ -292,14 +292,47 @@ class AuthenticatedCaptureTests(unittest.TestCase):
                     for number,page in frozen.pages():
                         out.seek(WRAPPER+(number-1)*PAGE)
                         out.write(page)
+            if checked in (2,3):
+                # The file timestamp can be reported again after the bytes
+                # were already included in the guarded block scan.
                 stat=self.encrypted.stat()
                 os.utime(self.encrypted,ns=(stat.st_atime_ns,stat.st_mtime_ns+100000000))
         with patch('qq_archive_next.materialize.verify_live_prefix',side_effect=checkpoint_at_seal):
             proof=update(self.encrypted,self.view,PASSWORD)
         self.assertEqual(proof['input_cut_strategy'],'wal_guarded_recheck')
         self.assertGreater(proof['repair_bytes'],0)
+        self.assertTrue(proof['main_timestamp_rechecked'])
         with closing(sqlite3.connect(self.view)) as check:
             self.assertEqual(check.execute('SELECT value FROM evidence').fetchone()[0],'first commit')
+
+    @unittest.skipUnless(os.name=='nt','Windows WAL locking protocol')
+    def test_guarded_timestamp_recheck_rejects_changed_bytes(self):
+        self._wal_update()
+        Path(str(self.encrypted)+'-shm').write_bytes(bytes(32768))
+        owned=[self.view,self.view.with_suffix('.pages.sqlite')]
+        before=[path.read_bytes() for path in owned]
+        checked=0
+
+        def change_after_guarded_scan(path,frozen,**kwargs):
+            nonlocal checked
+            verify_live_prefix(path,frozen,**kwargs)
+            checked+=1
+            if checked==3:
+                with self.encrypted.open('r+b') as out:
+                    out.seek(WRAPPER+PAGE+61)
+                    byte=out.read(1)[0]
+                    out.seek(-1,os.SEEK_CUR)
+                    out.write(bytes((byte^1,)))
+            if checked in (2,3):
+                stat=self.encrypted.stat()
+                os.utime(self.encrypted,ns=(stat.st_atime_ns,stat.st_mtime_ns+100000000))
+
+        with patch('qq_archive_next.materialize.verify_live_prefix',side_effect=change_after_guarded_scan):
+            with self.assertRaisesRegex(AuthenticationError,'changed during guarded timestamp recheck'):
+                update(self.encrypted,self.view,PASSWORD)
+        self.assertEqual(before,[path.read_bytes() for path in owned])
+        self.assertFalse(self.view.with_suffix('.dirty').exists())
+        self.assertFalse(self.view.with_suffix('.pending').exists())
 
     @unittest.skipUnless(os.name=='nt','Windows WAL locking protocol')
     def test_bulk_reads_are_unlocked_and_short_guard_timeout_leaves_clean_view(self):
