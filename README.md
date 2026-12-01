@@ -38,7 +38,7 @@ StateRoot 必须是尚不存在的新目录，与原数据和解压程序目录�
 ## 上游项目与资料来源
 
 - Windows／Android 数据库密钥外部工具由 QQBackup 独立维护，按设备与客户端版本核对其说明。 [qq-win-db-key](https://github.com/QQBackup/qq-win-db-key) · [QQDecrypt](https://github.com/QQBackup/QQDecrypt)
-- NTQQ 消息结构化组件的上游及授权说明。 [nt_msg_db_util](https://github.com/QQBackup/nt_msg_db_util) · [本项目第三方来源](qq_archive_next/ORIGIN.md)
+- NTQQ 消息结构化组件的上游及授权说明。 [nt_msg_db_util](https://github.com/QQBackup/nt_msg_db_util) · [QQNT_Export（历史导出参考）](https://github.com/Tealina28/QQNT_Export) · [本项目第三方来源](qq_archive_next/ORIGIN.md)
 - 手机 QQ 的聊天记录迁移与备份可以整理原始资料。QQArchiveNext 处理已取得且可验证的输入，官方 `MsgBackup` 文件须先走对应的恢复流程。 [QQ 聊天记录迁移、备份与恢复](https://consumer.huawei.com/cn/support/content/zh-cn01118495/)
 
 ## 开源与来源
