@@ -39,3 +39,7 @@ HTTP 仅监听 127.0.0.1，Host/Origin/独立会话令牌与媒体票据必须�
 ## 滚动仓库
 
 `repository.status` 返回保留点、固定点、是否已启用滚动管理及占用口径；`repository.compact` 通过唯一写入者重建、全文件验证并安全切换仓库；`repository.recover` 恢复中断的切换。三项均接受可选的 repository，缺省使用状态目录旁的 backup-repository。整理可通过既有任务取消接口取消，失败保留原仓。详细策略和空间要求见 [仓库说明](repository.md)。
+
+## 按群名定位
+
+用所选账号调用 `conversations`，将群名、群名片段或群号传给 `query`。命中后沿用返回的 `key` 打开消息。若同名命中多个结果，请按群号选择。已有的群号和会话标识可以继续使用。

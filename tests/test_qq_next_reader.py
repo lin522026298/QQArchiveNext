@@ -5,11 +5,14 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'viewer/qq_nt_archive_viewer/src'))
 from qq_archive_next.catalog import Catalog
 from qq_archive_next.reader import NextArchiveStore
+from qq_next_fixture import PASSWORD,native,wrap
 from test_qq_next_catalog import fixture
 
 
@@ -47,6 +50,45 @@ class ReaderTests(unittest.TestCase):
         self.assertIn(hits[0].msg_id,[m.msg_id for m in located])
         self.assertEqual(self.reader.observations(hits[0].msg_id)[0]['source_id'],'source')
         self.catalog.verify()
+
+    def test_group_name_and_number_open_same_account_conversation(self):
+        with closing(sqlite3.connect(self.input)) as db:
+            db.execute('''CREATE TABLE group_messages(
+                msg_id INTEGER PRIMARY KEY,timestamp INTEGER,direction INTEGER,
+                sender_uid TEXT,sender_qq INTEGER,group_id TEXT,group_qq INTEGER,
+                msg_type INTEGER,content_type INTEGER,proto_ver TEXT,inner_ts INTEGER,
+                text TEXT,content TEXT)''')
+            db.execute('INSERT INTO group_messages VALUES(1,100,0,\'sender\',123,\'uid\',456,1,1,NULL,NULL,\'sample\',\'{}\')')
+            db.commit()
+        self.catalog.import_sqlite(self.input,**self.args)
+        state_id=str(uuid.uuid4())
+        (self.root/'OWNER.json').write_text(json.dumps({'schema':'qq-next-state/1','id':state_id}),encoding='utf-8')
+        (self.root/'private').mkdir()
+        (self.root/'private/source.key').write_bytes(PASSWORD)
+        recovery=self.root/'recovery/current'
+        sources=[]
+        for account,title in (('account','本账号测试群'),('other','其他账号测试群')):
+            archive=recovery/account
+            archive.mkdir(parents=True)
+            source=self.root/(account+'.sqlite')
+            native(source)
+            with closing(sqlite3.connect(source)) as db:
+                db.execute('CREATE TABLE group_list("60001" INTEGER,"60007" TEXT)')
+                db.execute('INSERT INTO group_list VALUES (?,?)',(456,title))
+                db.commit()
+            wrap(source,archive/'group_info.db')
+            sources.append({'id':account,'account_key':account,
+                'database':str(self.root.parent/'unused-fixture-source'/'nt_msg.db'),
+                'key_file':'private/source.key'})
+        config={'schema':'qq-next-config/2','state_id':state_id,'sources':sources,
+            'recovery_packages':[{'id':'current-original-input','root':'recovery/current',
+                                  'inventory':'recovery/current_inventory.jsonl'}]}
+        (self.root/'config.private.json').write_text(json.dumps(config),encoding='utf-8')
+        by_name=self.reader.conversations('本账号测试群','群聊')
+        self.assertEqual(len(by_name),1)
+        self.assertEqual(by_name,self.reader.conversations('456','群聊'))
+        self.assertEqual(self.reader.conversations('其他账号测试群','群聊'),[])
+        self.assertEqual([message.text for message in self.reader.latest_messages(by_name[0])],['sample'])
 
     def test_live_summary_reloads_after_old_message_edit_and_backfill(self):
         first,overview,conversations=self.reader.summaries();self.assertEqual(overview['c2c_messages'],411)

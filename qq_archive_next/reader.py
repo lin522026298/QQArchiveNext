@@ -11,6 +11,7 @@ from pathlib import Path
 
 from qq_nt_archive_viewer.archive_store import ArchiveStore, ArchiveError, Conversation
 from .catalog import Catalog
+from .group_titles import archived_group_titles
 from . import codec
 from .content_pool import sql_text_expression
 
@@ -44,6 +45,7 @@ class NextArchiveStore(ArchiveStore):
         self.identity_connection=None
         self.identity_schema=self.identity_coverage=self.identity_snapshot_coverage=self.identity_snapshot_id=None
         self._snapshot_contact_cache={};self._snapshot_group_title_cache={};self._snapshot_member_cache={}
+        self._archived_group_titles=None
         self.account_id=str(account_label or self.manifest.get('account_id') or self.manifest['account_key'])
         self.storage_account_id=self.account_id
         self.catalog_account_key=str(self.manifest['account_key'])
@@ -224,6 +226,16 @@ class NextArchiveStore(ArchiveStore):
             if version!=self._data_version:
                 self._conversation_cache=self._conversation_index=None;self._data_version=version
             return super().conversations(*args,**kwargs)
+
+    def _snapshot_lookup_group_title(self,qq_value,uid_values):
+        number=self._group_number(qq_value,uid_values)
+        if number is not None:
+            if self._archived_group_titles is None:
+                self._archived_group_titles=archived_group_titles(
+                    self.manifest_path.parent,self.catalog_account_key,self.cancelled)
+            if title:=self._archived_group_titles.get(number):
+                return title,'snapshot_group_name'
+        return super()._snapshot_lookup_group_title(qq_value,uid_values)
 
     def _load_conversations(self):
         if self._conversation_cache is not None:return self._conversation_cache
