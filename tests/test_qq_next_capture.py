@@ -292,7 +292,7 @@ class AuthenticatedCaptureTests(unittest.TestCase):
                     for number,page in frozen.pages():
                         out.seek(WRAPPER+(number-1)*PAGE)
                         out.write(page)
-            if checked in (2,3):
+            if checked >= 2:
                 # The file timestamp can be reported again after the bytes
                 # were already included in the guarded block scan.
                 stat=self.encrypted.stat()
@@ -306,7 +306,40 @@ class AuthenticatedCaptureTests(unittest.TestCase):
             self.assertEqual(check.execute('SELECT value FROM evidence').fetchone()[0],'first commit')
 
     @unittest.skipUnless(os.name=='nt','Windows WAL locking protocol')
+    def test_continuous_wal_appends_leave_a_readable_cut_and_catch_up(self):
+        db,wal=self._wal_update()
+        Path(str(self.encrypted)+'-shm').write_bytes(bytes(32768))
+        commits=[]
+        def write_during_validation(path,frozen,**kwargs):
+            verify_live_prefix(path,frozen,**kwargs)
+            value='during-check-'+str(len(commits)+1)
+            db.execute('UPDATE evidence SET value=? WHERE id=1',(value,))
+            db.commit()
+            commits.append(value)
+            data=encrypted_wal(Path(str(self.plain)+'-wal').read_bytes())
+            self.assertTrue(data.startswith(wal.read_bytes()))
+            with wal.open('ab') as out:
+                out.write(data[out.tell():])
+            stamp=self.encrypted.stat()
+            os.utime(self.encrypted,ns=(stamp.st_atime_ns,stamp.st_mtime_ns+100000000))
+
+        with patch('qq_archive_next.materialize.verify_live_prefix',side_effect=write_during_validation):
+            proof=update(self.encrypted,self.view,PASSWORD)
+        self.assertTrue(proof['main_timestamp_rechecked'])
+        self.assertGreaterEqual(len(commits),6)
+        with closing(sqlite3.connect(self.view)) as check:
+            self.assertEqual(check.execute('SELECT value FROM evidence').fetchone()[0],commits[1])
+        update(self.encrypted,self.view,PASSWORD)
+        with closing(sqlite3.connect(self.view)) as check:
+            self.assertEqual(check.execute('SELECT value FROM evidence').fetchone()[0],commits[-1])
+
+    @unittest.skipUnless(os.name=='nt','Windows WAL locking protocol')
     def test_guarded_timestamp_recheck_rejects_changed_bytes(self):
+        for change_at in (3,5):
+            with self.subTest(change_at=change_at):
+                self._reject_timestamp_change(change_at)
+
+    def _reject_timestamp_change(self,change_at):
         self._wal_update()
         Path(str(self.encrypted)+'-shm').write_bytes(bytes(32768))
         owned=[self.view,self.view.with_suffix('.pages.sqlite')]
@@ -317,13 +350,13 @@ class AuthenticatedCaptureTests(unittest.TestCase):
             nonlocal checked
             verify_live_prefix(path,frozen,**kwargs)
             checked+=1
-            if checked==3:
+            if checked==change_at:
                 with self.encrypted.open('r+b') as out:
                     out.seek(WRAPPER+PAGE+61)
                     byte=out.read(1)[0]
                     out.seek(-1,os.SEEK_CUR)
                     out.write(bytes((byte^1,)))
-            if checked in (2,3):
+            if checked>=2:
                 stat=self.encrypted.stat()
                 os.utime(self.encrypted,ns=(stat.st_atime_ns,stat.st_mtime_ns+100000000))
 

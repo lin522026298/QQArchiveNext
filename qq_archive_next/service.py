@@ -67,10 +67,15 @@ class Coordinator:
         self.pending_requests=set()
         self.active_request=None
         self.retry_after={};self.media_retry_after={}
+        from .health import TRANSIENT_INPUT
         wall=time.time();mono=time.monotonic()
         for identity,value in self.status['sources'].items():
             for field,target in [('capture_issue',self.retry_after),('media_issue',self.media_retry_after)]:
-                due=value.get(field,{}).get('next_retry',0)
+                issue=value.get(field,{})
+                due=issue.get('next_retry',0)
+                if issue.get('code') in TRANSIENT_INPUT and isinstance(due,(int,float)):
+                    due=min(due,wall+120)
+                    issue['next_retry']=due
                 if isinstance(due,(int,float)) and wall<due<=wall+900:target[identity]=mono+due-wall
 
     def save_status(self):
@@ -121,6 +126,8 @@ class Coordinator:
     def capture(self,catalog,source,*,force=False,deep=True):
         identity=source['id'];view=self.root/'views'/identity/'current.sqlite'
         self.status['state']='capturing';self.status['active_source']=identity;self.save_status()
+        # A commit during capture belongs to a later cut. Preserve its trigger.
+        initial_signature=signature(source)
         proof=update(Path(source['database']),view,key_bytes(self.root,source),cancelled=self.cancelled,deep=deep)
         known=catalog.db.execute('SELECT binding FROM source WHERE id=?',(identity,)).fetchone()
         if known and known['binding']!=proof['binding']:raise ValueError('source generation/catalog binding mismatch')
@@ -152,7 +159,7 @@ class Coordinator:
             event(self.root,'recovered',source_id=identity,component='capture',code=previous['capture_issue']['code'])
         self.retry_after.pop(identity,None)
         self.status['sources'][identity]['last_structural_check']=self.last_deep.get(identity)
-        self.last_signature[identity]=signature(source)
+        self.last_signature[identity]=initial_signature
         self.last_full[identity]=time.monotonic()
         return result
 
@@ -322,7 +329,8 @@ class Coordinator:
                     due=due or (signature(source)!=self.last_signature.get(identity) and now-self.last_attempt.get(identity,0)>=self.config['capture_seconds'])
                     media_due=media and source.get('media_root') and (once or now-self.last_media.get(identity,0)>=self.config['media_seconds'])
                     if not once and not force:
-                        due=due and now>=self.retry_after.get(identity,0)
+                        if identity in self.retry_after:
+                            due=now>=self.retry_after[identity]
                         media_due=media_due and now>=self.media_retry_after.get(identity,0)
                     if not due and not media_due:continue
                     changed=True

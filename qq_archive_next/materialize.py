@@ -136,12 +136,10 @@ def size_matches(current,expected,allow_growth):
     return current==expected or (allow_growth and current>expected and (current-WRAPPER)%PAGE==0)
 
 
-def verify_main(source,identity,wrapper,*,mtime=False,allow_growth=False):
+def verify_main(source,identity,wrapper,*,allow_growth=False):
     current=source.stat()
     if (current.st_dev,current.st_ino)!=identity[:2] or not size_matches(current.st_size,identity[2],allow_growth):
         raise AuthenticationError('main database replaced or resized during capture')
-    if mtime and current.st_mtime_ns!=identity[3]:
-        raise AuthenticationError('main database changed during capture after the two main checks')
     with source.open('rb',buffering=0) as check:
         if check.read(WRAPPER)!=wrapper:
             raise AuthenticationError('main wrapper changed during capture')
@@ -275,23 +273,31 @@ def guarded_refresh(source,wal_path,wrapper,salt,identity,shm_identity,witness,d
         confirmed=verify_main(source,cut,wrapper)
         timestamp_rechecked=confirmed[3]!=cut[3]
         if timestamp_rechecked:
-            with source.open('rb',buffering=0) as main:
-                reread=hashlib.sha256()
-                remaining=confirmed[2]
-                while remaining:
-                    check()
-                    size=min(remaining,MAIN_BLOCK)
-                    block=main.read(size)
-                    if len(block)!=size:
-                        raise AuthenticationError('main database resized during guarded timestamp recheck')
-                    reread.update(block)
-                    remaining-=size
-                if reread.digest()!=digest.digest():
-                    raise AuthenticationError('main database changed during guarded timestamp recheck')
-            verify_live_prefix(wal_path,wal,cancelled=check)
-            if source_wal is not None:
-                verify_epoch(wal_path,source_wal)
-            verify_main(source,confirmed,wrapper,mtime=True)
+            # The cut is the authenticated bytes captured under READ_LOCK(0).
+            # Repeated timestamp publication may race even the full reread.
+            # If that happens, reprove once more after the last WAL check.
+            # A later timestamp alone cannot invalidate an already proven cut.
+            for _ in range(2):
+                with source.open('rb',buffering=0) as main:
+                    reread=hashlib.sha256()
+                    remaining=confirmed[2]
+                    while remaining:
+                        check()
+                        size=min(remaining,MAIN_BLOCK)
+                        block=main.read(size)
+                        if len(block)!=size:
+                            raise AuthenticationError('main database resized during guarded timestamp recheck')
+                        reread.update(block)
+                        remaining-=size
+                    if reread.digest()!=digest.digest():
+                        raise AuthenticationError('main database changed during guarded timestamp recheck')
+                verify_live_prefix(wal_path,wal,cancelled=check)
+                if source_wal is not None:
+                    verify_epoch(wal_path,source_wal)
+                observed=verify_main(source,confirmed,wrapper)
+                if observed==confirmed:
+                    break
+                confirmed=observed
         check()
         return wal,confirmed,digest.hexdigest(),repairs,added,guard,timestamp_rechecked
     finally:

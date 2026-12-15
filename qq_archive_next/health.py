@@ -13,6 +13,7 @@ from .config import inside
 from .materialize import atomic_json
 
 _lock=RLock()
+TRANSIENT_INPUT={'input_busy','freeze_budget'}
 IMPORTANT_OPERATIONS={'backup','verify','restore','backup.verify','export-portable','archive.start','repository.compact','repository.recover'}
 RULES={
  'input':('请检查输入','目标目录或操作参数需要调整，未覆盖已有资料。','查看任务中的具体提示，选择新的目标目录或修正参数。',False),
@@ -38,7 +39,7 @@ def diagnose(error):
     elif any(s in lower for s in ('disk is full','disk full','not enough space')) or getattr(error,'errno',None)==errno.ENOSPC or getattr(error,'winerror',None)==112:code='disk_full'
     elif any(s in lower for s in ('hash mismatch','hash differs','integrity','malformed','corrupt','replay differs','bytes differ','owned view changed')):code='integrity'
     elif any(s in lower for s in ('authentication','hmac','invalid saved source key','invalid saved key')):code='authentication'
-    elif any(s in lower for s in ('checkpoint is active','database is locked','database table is locked','during capture','during baseline','wal prefix','wal changed','wal grew','wal reset','frozen committed','sharing violation')) or getattr(error,'winerror',None) in (32,33):code='input_busy'
+    elif any(s in lower for s in ('checkpoint is active','database is locked','database table is locked','during capture','during guarded','during baseline','wal prefix','wal changed','wal grew','wal reset','frozen committed','sharing violation')) or getattr(error,'winerror',None) in (32,33):code='input_busy'
     elif isinstance(error,FileNotFoundError) or 'no such file' in lower:code='source_missing'
     elif isinstance(error,PermissionError) or 'permission denied' in lower or 'access is denied' in lower:code='permission'
     else:code='unexpected'
@@ -48,11 +49,18 @@ def diagnose(error):
 
 def retry_failure(error,previous=None,*,now=None,interval=60):
     now=time.time() if now is None else now;value=diagnose(error);previous=previous or {}
-    same=previous.get('code')==value['code']
+    same=previous.get('code')==value['code'] or (
+        previous.get('code') in TRANSIENT_INPUT and value['code'] in TRANSIENT_INPUT)
     count=int(previous.get('count',0))+1 if same else 1
     first=previous.get('first_failure',now) if same else now
     if not isinstance(first,(int,float)) or first>now:first=now
-    delay=min(900,max(5,interval)*2**min(count-1,4))
+    if value['code'] in TRANSIENT_INPUT:
+        # Leave a quiet period after costly scans without a 15-minute blind spot.
+        delay=min(120,max(5,min(interval,30))*2**min(count-1,2))
+        if value['code']=='freeze_budget':
+            delay=max(60,delay)
+    else:
+        delay=min(900,max(5,interval)*2**min(count-1,4))
     return value|{'count':count,'first_failure':first,'last_failure':now,'next_retry':now+delay,'retry_seconds':delay}
 
 
@@ -84,12 +92,13 @@ def report(root,config,active,last,jobs,*,now=None,missing_since=None):
                     if not failure and field=='capture_issue' and source.get('state')=='retry' and source.get('error'):
                         failure=retry_failure(source['error'],now=source.get('last_attempt',now))
                     if not failure:continue
-                    aged=now-failure.get('first_failure',now)>=1800 and failure.get('count',1)>=3
+                    aged=now-failure.get('first_failure',now)>=7200 and failure.get('count',1)>=3
                     important=bool(failure.get('immediate') or aged)
-                    item=failure|{'id':'source:'+identity+':'+component+':'+failure['code'],'source_id':identity,'component':component,
+                    incident='input_busy' if failure['code'] in TRANSIENT_INPUT else failure['code']
+                    item=failure|{'id':'source:'+identity+':'+component+':'+incident,'source_id':identity,'component':component,
                       'important':important,'severity':'critical' if failure.get('immediate') else 'warning' if aged else 'info','page':'health'}
                     if aged and not failure.get('immediate'):
-                        item['title']=component+'长时间未成功';item['summary']='连续重试超过 30 分钟，建议检查来源与当前负载。'
+                        item['title']=component+'长时间未成功';item['summary']='连续重试已达 2 小时，建议检查来源与当前负载。'
                     issues.append(item)
     outcomes=[]
     for operation in IMPORTANT_OPERATIONS:

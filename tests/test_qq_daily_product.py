@@ -37,20 +37,25 @@ class DailyProductTests(unittest.TestCase):
         for _ in range(8):
             failure=health.retry_failure(AuthenticationError('read-only input freeze exceeded its checkpoint guard budget'),failure,now=now)
             delays.append(failure['retry_seconds'])
-        self.assertEqual(delays,[60,120,240,480,900,900,900,900])
+        self.assertEqual(delays,[60,60,120,120,120,120,120,120])
         state=self.state(failure);config={'auto_capture':True}
-        info=health.report(self.root,config,state,state,[],now=now+100)
-        self.assertEqual(info['important_count'],0);self.assertIsNone(health.next_notice(self.root,info,now=now+100))
-        stalled=health.report(self.root,config,state,state,[],now=now+1801)
+        info=health.report(self.root,config,state,state,[],now=now+7199)
+        self.assertEqual(info['important_count'],0);self.assertIsNone(health.next_notice(self.root,info,now=now+7199))
+        stalled=health.report(self.root,config,state,state,[],now=now+7201)
         self.assertEqual(stalled['important_count'],1)
-        first=health.next_notice(self.root,stalled,now=now+1801);self.assertTrue(first['target'].startswith('health/'))
-        self.assertIsNone(health.next_notice(self.root,stalled,now=now+1802))
+        first=health.next_notice(self.root,stalled,now=now+7201);self.assertTrue(first['target'].startswith('health/'))
+        self.assertIsNone(health.next_notice(self.root,stalled,now=now+7202))
+        alternate=health.retry_failure('source checkpoint is active',failure,now=now+7203)
+        switched=self.state(alternate)
+        busy=health.report(self.root,config,switched,switched,[],now=now+8200)
+        self.assertEqual(busy['important_count'],1)
+        self.assertIsNone(health.next_notice(self.root,busy,now=now+8200))
         # A recovery and a repeated same fault must not reset the notice cooldown.
-        self.assertEqual(health.report(self.root,config,self.state(),self.state(),[],now=now+1900)['important_count'],0)
-        self.assertIsNone(health.next_notice(self.root,stalled,now=now+3000))
+        self.assertEqual(health.report(self.root,config,self.state(),self.state(),[],now=now+7300)['important_count'],0)
+        self.assertIsNone(health.next_notice(self.root,stalled,now=now+9000))
         reloaded=json.loads(health.notice_path(self.root).read_text())
         self.assertIn(first['id'],reloaded['sent'])
-        self.assertIsNotNone(health.next_notice(self.root,stalled,now=now+1801+21600))
+        self.assertIsNotNone(health.next_notice(self.root,stalled,now=now+7201+21600))
 
     def test_true_faults_specific_actions_and_historic_failed_start_resolves(self):
         now=1_000_000;failure=health.retry_failure(ValueError('QQ client version changed; capture stopped pending a tested new binding'),now=now)
@@ -184,6 +189,59 @@ class CaptureReliabilityTests(unittest.TestCase):
         finally:catalog.close()
         state=coordinator.status['sources'][source['id']]
         self.assertEqual(state['state'],'ok');self.assertNotIn('capture_issue',state);self.assertIn('media_issue',state)
+
+    def test_busy_automatic_recovery_and_commit_during_import(self):
+        from qq_archive_next.reader import NextArchiveStore
+        from qq_next_fixture import wrap
+        from contextlib import closing
+
+        plain=self.fixture.source/'plain.sqlite'
+        source=self.fixture.source/'nt_msg.db'
+        with closing(sqlite3.connect(plain)) as db:
+            db.execute('CREATE TABLE c2c_msg_table("40001" INTEGER PRIMARY KEY,"40050" INTEGER,"40013" INTEGER,"40020" TEXT,"40033" INTEGER,"40021" TEXT,"40030" INTEGER,"40011" INTEGER,"40012" INTEGER,"40800" BLOB)')
+            db.commit()
+
+        def append(number):
+            with closing(sqlite3.connect(plain)) as db:
+                db.execute('INSERT INTO c2c_msg_table VALUES(?,?,?,?,?,?,?,?,?,?)',
+                           (number,1000+number,0,'sender',111,'peer',222,1,0,b''))
+                db.commit()
+            wrap(plain,source)
+
+        append(1)
+        runner=Coordinator(self.fixture.state)
+        runner.config['auto_backup']=False
+        attempts=[]
+        clock=[100000.0]
+        def capture(*args,**kwargs):
+            attempts.append(clock[0])
+            if len(attempts)<=3:
+                append(len(attempts)+1)
+                raise AuthenticationError('source checkpoint is active')
+            proof=update(*args,**kwargs)
+            if len(attempts)==4:
+                append(5)  # Arrives after the cut. There will be no further writes.
+            return proof
+
+        def advance(seconds):
+            clock[0]+=seconds
+            if len(attempts)>=5 or clock[0]>100500:
+                runner.stop.set()
+
+        with patch('qq_archive_next.service.update',side_effect=capture), \
+             patch('qq_archive_next.service.time.monotonic',side_effect=lambda:clock[0]), \
+             patch.object(runner.stop,'wait',side_effect=advance):
+            status=runner.run(media=False)
+        self.assertEqual([b-a for a,b in zip(attempts,attempts[1:])],[30,60,120,60])
+        self.assertNotIn('capture_issue',status['sources']['current-test'])
+        events=json.loads((self.fixture.state/'ui/health-events.private.json').read_text())['events']
+        self.assertEqual([item['kind'] for item in events],['retry']*3+['recovered'])
+        with closing(sqlite3.connect(self.fixture.state/'catalog.sqlite')) as db:
+            ids=db.execute('SELECT source_msg_id FROM message_head JOIN message_version USING(version_id)').fetchall()
+            self.assertEqual(sorted(ids),[(str(n),) for n in range(1,6)])
+        with closing(NextArchiveStore(self.fixture.state/'viewer-account-test.json')) as reader:
+            conversation=next(iter(reader.conversations()))
+            self.assertEqual(sorted(m.timestamp for m in reader.latest_messages(conversation)),list(range(1001,1006)))
 
     def test_startup_failure_has_durable_actionable_reason(self):
         coordinator=Coordinator(self.fixture.state)
