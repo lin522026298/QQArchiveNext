@@ -111,6 +111,21 @@ class RepositoryGcTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'unrecognized'):gc.discard_old(self.repo,old)
         self.assertTrue((old/'blocks.sqlite').exists());self.assertTrue((old/'personal-note.txt').exists())
 
+    def test_restart_cleans_only_recorded_verification_copy(self):
+        identity=self.point(1,pin=True)
+        candidate=self.base/('.repository.compact-'+'a'*32)
+        gc.rebuild(self.repo,candidate)
+        gc._remember_verification(self.repo,candidate)
+        unknown=candidate/'unknown.txt'
+        unknown.write_text('preserve')
+        self.assertTrue(gc.recover(self.repo)['cleanup_pending'])
+        self.assertTrue(unknown.exists())
+        unknown.unlink()
+        self.assertEqual(gc.recover(self.repo)['state'],'clean')
+        self.assertFalse(candidate.exists())
+        self.assertFalse(gc._verification_marker(self.repo).exists())
+        backup.verify_point(self.repo,identity)
+
     def test_failed_compaction_cleans_only_the_new_build(self):
         self.point(1);before=(self.repo/'refs.json').read_bytes()
         with patch('qq_archive_next.backup.verify_point',side_effect=ValueError('injected verification failure')):

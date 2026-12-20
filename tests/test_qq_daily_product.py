@@ -57,6 +57,25 @@ class DailyProductTests(unittest.TestCase):
         self.assertIn(first['id'],reloaded['sent'])
         self.assertIsNotNone(health.next_notice(self.root,stalled,now=now+7201+21600))
 
+    def test_automatic_compaction_recovery_and_space_notice(self):
+        operation='repository.compact'
+        error='insufficient free space for an independent repository generation · E: 盘整理需要 50 GiB'
+        def status(now):
+            return health.report(self.root,{},None,{},[],now=now)
+        for index in range(3):
+            health.outcome(self.root,operation,'failed',finished=10000+index*3600,error=error)
+            if index<2:
+                self.assertIsNone(health.next_notice(self.root,status(10000+index*3600)))
+        self.assertEqual(status(17200)['important_count'],1)
+        self.assertIn('E:',status(17200)['issues'][0]['summary'])
+        health.outcome(self.root,'backup','completed',finished=17201)
+        self.assertEqual(status(17202)['important_count'],1)
+        health.outcome(self.root,operation,'completed',finished=17203)
+        self.assertEqual(status(17204)['issues'],[])
+        self.assertEqual(status(17204)['events'][-1]['kind'],'recovered')
+        health.outcome(self.root,operation,'failed',finished=17205,error='disk full')
+        self.assertEqual(status(17206)['important_count'],1)
+
     def test_true_faults_specific_actions_and_historic_failed_start_resolves(self):
         now=1_000_000;failure=health.retry_failure(ValueError('QQ client version changed; capture stopped pending a tested new binding'),now=now)
         state=self.state(failure)
@@ -242,6 +261,26 @@ class CaptureReliabilityTests(unittest.TestCase):
         with closing(NextArchiveStore(self.fixture.state/'viewer-account-test.json')) as reader:
             conversation=next(iter(reader.conversations()))
             self.assertEqual(sorted(m.timestamp for m in reader.latest_messages(conversation)),list(range(1001,1006)))
+
+    def test_writer_publishes_both_compaction_success_paths(self):
+        runner=Coordinator(self.fixture.state)
+        repo=self.fixture.root/'backup-repository'
+        opts={'repository':repo}
+        def check(command,result):
+            runner.commands.put((command,opts))
+            with patch.object(runner,'archive_revision',return_value=[]), \
+                 patch('qq_archive_next.backup.create',return_value=result), \
+                 patch('qq_archive_next.repository_gc.compact',return_value=result):
+                self.assertTrue(runner.maintenance(None))
+            self.assertEqual(runner.status['maintenance']['state'],'ok')
+            return health.report(self.fixture.state,{},None,{},[])['issues']
+        failure={'id':'fixture','repository_maintenance':{'state':'error',
+            'error':'insufficient free space for an independent repository generation'}}
+        self.assertEqual(check('backup',failure)[0]['code'],'compact_space')
+        self.assertEqual(check('backup',{'id':'fixture'})[0]['code'],'compact_space')
+        self.assertEqual(check('backup',{'id':'fixture','compaction':{'state':'committed'}}),[])
+        self.assertEqual(check('backup',failure)[0]['code'],'compact_space')
+        self.assertEqual(check('compact',{'state':'committed'}),[])
 
     def test_startup_failure_has_durable_actionable_reason(self):
         coordinator=Coordinator(self.fixture.state)

@@ -25,6 +25,7 @@ RULES={
  'source_generation':('来源绑定需要核对','来源代际与已有归档绑定不一致，未提交新数据。','让 Agent 核对来源与账号绑定，保留旧资料和备份，不要覆盖重建。',True),
  'authentication':('来源认证未通过','输入页未能通过认证，未提交该切面。','核对已保存的来源绑定和客户端版本，可执行完整校验；不要在聊天中提供密钥。',True),
  'integrity':('完整性检查未通过','文件或记录校验发现不一致。','保留现场，查看诊断；使用完整校验和已验证备份恢复到新目录。',True),
+ 'compact_space':('备份整理等待空间','整理需要额外空间来构建并验证新仓，现有恢复点仍保留。','查看下方盘符和空间要求，腾出空间后可等自动重试。',False),
  'disk_full':('磁盘空间不足','归档或备份写入因空间不足未完成。','清理可再生成的临时数据或更换有足够空间的目标，再重试。',True),
  'unexpected':('操作暂未完成','本次操作没有确认完成，已有资料保留。','查看具体原因和诊断，再选择重新检查或相关任务。',False),
 }
@@ -33,6 +34,7 @@ RULES={
 def diagnose(error):
     message=str(error);lower=message.casefold()
     if any(s in lower for s in ('requires a new destination','requires a fresh separate','destination must','overlap','unknown account','invalid interval','invalid page','unsupported settings','unknown source')):code='input'
+    elif 'insufficient free space for an independent repository generation' in lower:code='compact_space'
     elif 'guard budget' in lower:code='freeze_budget'
     elif any(s in lower for s in ('client version changed','client version unavailable','qq version resource','configured qq client version')):code='client_version'
     elif any(s in lower for s in ('generation changed; explicit','generation/catalog binding','binding mismatch')):code='source_generation'
@@ -105,14 +107,16 @@ def report(root,config,active,last,jobs,*,now=None,missing_since=None):
         try:outcomes.append(json.loads(inside(root,'ui/operation-outcomes/'+operation+'.json').read_text(encoding='utf-8')))
         except (OSError,ValueError):continue
     maintenance=last.get('maintenance',{})
-    if maintenance.get('state')=='error' and not any(o['operation']==maintenance.get('action') for o in outcomes):
+    action=maintenance.get('action')
+    operation={'compact':'repository.compact','recover':'repository.recover'}.get(action,action)
+    if maintenance.get('state')=='error' and not any(o['operation']==operation for o in outcomes):
         diagnosis=diagnose(maintenance.get('error','维护操作失败'))
         important=diagnosis['code']!='input' and (maintenance.get('action') in ('backup','verify') or diagnosis['immediate'])
         issues.append(diagnosis|{'id':'maintenance:'+maintenance.get('action','unknown')+':'+diagnosis['code'],
           'important':important,'severity':'critical' if important else 'info','operation':maintenance.get('action'),'page':'jobs'})
     # Only the latest outcome of each important operation is unresolved.
     latest={}
-    for job in [*jobs,*outcomes]:
+    for job in [*outcomes,*jobs]:
         operation=job.get('operation')
         if operation not in IMPORTANT_OPERATIONS:continue
         if job.get('state') in {'queued','running','cancelled'}:continue
@@ -122,7 +126,10 @@ def report(root,config,active,last,jobs,*,now=None,missing_since=None):
         if operation=='archive.start' and active:continue
         diagnosis=diagnose(job.get('error','上次任务未确认完成'))
         important=diagnosis['code']!='input'
-        issues.append(diagnosis|{'id':'job:'+operation+':'+diagnosis['code'],'important':important,'severity':'critical' if important else 'info','operation':operation,
+        if diagnosis['code']=='compact_space':
+            important=job.get('attempts',1)>=3 and now-job.get('first_failure',now)>=7200
+            diagnosis['summary']=diagnosis['detail'].split(' · ')[-1] if ' · ' in diagnosis['detail'] else diagnosis['summary']
+        issues.append(diagnosis|{'id':'job:'+operation+':'+diagnosis['code'],'important':important,'severity':('warning' if diagnosis['code']=='compact_space' else 'critical') if important else 'info','operation':operation,
           'job_id':job.get('id'),'page':'jobs','title':('恢复任务未完成' if operation=='restore' else diagnosis['title'])})
     for item in issues:item['target']='health/'+quote(item['id'],safe='')
     try:events=json.loads(inside(root,'ui/health-events.private.json').read_text(encoding='utf-8'))['events']
@@ -173,7 +180,18 @@ def outcome(root,operation,state,*,finished=None,error=None,job_id=None,created=
     with _lock:
         try:previous=json.loads(path.read_text(encoding='utf-8'))
         except (OSError,ValueError):previous={}
-        if previous.get('finished',0)>value['finished']:return
+        if previous.get('finished',0)>=value['finished']:return
+        if operation=='repository.compact':
+            if state=='failed' and diagnose(error)['code']=='compact_space':
+                continuing=previous.get('state')=='failed' and diagnose(previous.get('error',''))['code']=='compact_space'
+                # The GUI records the same writer result again when its job exits.
+                duplicate=continuing and job_id and created and created<=previous['finished'] and previous.get('error')==value['error']
+                value['attempts']=previous.get('attempts',1)+(0 if duplicate else 1) if continuing else 1
+                value['first_failure']=previous.get('first_failure',previous.get('finished')) if continuing else value['finished']
+                if not duplicate:
+                    event(root,'retry',operation=operation,code='compact_space',detail=value['error'],count=value['attempts'])
+            elif state=='completed' and previous.get('state') in ('failed','interrupted'):
+                event(root,'recovered',operation=operation,code=diagnose(previous.get('error',''))['code'])
         temporary=path.with_name(path.name+'.'+uuid.uuid4().hex+'.partial')
         try:
             path.parent.mkdir(parents=True,exist_ok=True)

@@ -202,9 +202,12 @@ class Coordinator:
                 from .backup import create
                 result=create(self.root,options['repository'],include_keys=options.get('include_keys',False),pin=options.get('pin',False),cancelled=self.cancelled)
                 atomic_json(self.root/'backup_receipt.private.json',{'revision':self.archive_revision(catalog),'point':result['id'],'finished':time.time()})
-                if result.get('repository_maintenance',{}).get('state')=='error':
-                    from .health import outcome
-                    outcome(self.root,'repository.compact','failed',error=result['repository_maintenance']['error'])
+                from .health import outcome
+                maintenance=result.get('repository_maintenance',{})
+                if maintenance.get('state')=='error':
+                    outcome(self.root,'repository.compact','failed',error=maintenance['error'])
+                elif result.get('compaction',{}).get('state')=='committed':
+                    outcome(self.root,'repository.compact','completed')
             elif command=='verify':
                 result=catalog.verify(cancelled=self.cancelled,progress=progress)
                 if self.config['schema']=='qq-next-config/2':
@@ -256,7 +259,8 @@ class Coordinator:
             self.status.pop('progress',None)
             from .health import outcome
             result_state=self.status['maintenance']
-            outcome(self.root,command,'completed' if result_state['state']=='ok' else 'failed' if result_state['state']=='error' else 'cancelled',
+            operation={'compact':'repository.compact','recover':'repository.recover'}.get(command,command)
+            outcome(self.root,operation,'completed' if result_state['state']=='ok' else 'failed' if result_state['state']=='error' else 'cancelled',
               finished=result_state.get('finished'),error=result_state.get('error'))
             if self.active_request:
                 atomic_json(self.root/'requests/results'/(self.active_request+'.json'),self.status['maintenance'])

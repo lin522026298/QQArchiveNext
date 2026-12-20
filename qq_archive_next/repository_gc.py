@@ -409,10 +409,89 @@ def _checked_journal(repo,value):
     return old,candidate
 
 
+def _verification_marker(repo):
+    return repo.parent/('.'+repo.name+'.verifying.json')
+
+
+def _remember_verification(repo,candidate):
+    atomic_json(_verification_marker(repo),{
+        'schema':'qq-next-verifying/1','candidate':candidate.name,
+        'directory_id':_fingerprint(candidate)[:2],
+        'receipt':hashlib.sha256((candidate/'COMPACTION_RECEIPT.json').read_bytes()).hexdigest(),
+        'pack':_fingerprint(candidate/'blocks.sqlite') if (candidate/'blocks.sqlite').exists() else None})
+
+
+@guarded(write=True)
+def _discard_interrupted_verification(repo,*,cancelled=lambda:False):
+    """Only remove a recorded pre-switch build while its source still matches."""
+    marker=_safe(_verification_marker(repo))
+    if not marker.exists():return
+    record=json.loads(marker.read_bytes())
+    name=record.get('candidate','')
+    prefix='.'+repo.name+'.compact-'
+    suffix=name[len(prefix):]
+    if (record.get('schema')!='qq-next-verifying/1' or not name.startswith(prefix)
+            or len(suffix)!=32 or any(c not in '0123456789abcdef' for c in suffix)):
+        raise ValueError('invalid verification marker')
+    candidate=_safe(repo.parent/name)
+    if not candidate.exists():
+        marker.unlink()
+        return
+    with lease(candidate,write=True,cancelled=cancelled):
+        _dedicated(candidate)
+        raw=(candidate/'COMPACTION_RECEIPT.json').read_bytes()
+        receipt=json.loads(raw)
+        pack=candidate/'blocks.sqlite'
+        if (record['directory_id']!=_fingerprint(candidate)[:2]
+                or hashlib.sha256(raw).hexdigest()!=record['receipt']
+                or (candidate/'OWNER.json').read_bytes()!=(repo/'OWNER.json').read_bytes()
+                or hashlib.sha256((repo/'refs.json').read_bytes()).hexdigest()!=receipt['source_refs_sha256']
+                or (receipt['source_pack'] and _fingerprint(repo/'blocks.sqlite')!=receipt['source_pack'])
+                or (pack.exists() and _fingerprint(pack)!=record['pack'])):
+            raise ValueError('verification inputs changed; preserve candidate')
+        for key,digest in receipt['descriptor_sha256'].items():
+            if len(key)!=64 or any(c not in '0123456789abcdef' for c in key):
+                raise ValueError('invalid verification descriptor')
+            if hashlib.sha256((repo/'points'/(key+'.json')).read_bytes()).hexdigest()!=digest:
+                raise ValueError('original point changed; preserve candidate')
+        files=[]
+        for path in _walk_files(candidate):
+            if cancelled():raise InterruptedError('verification cleanup cancelled')
+            parts=path.relative_to(candidate).parts
+            if len(parts)==1 and path.name in {'OWNER.json','COMPACTION_RECEIPT.json','blocks.sqlite',
+                                               'refs.json','RETENTION.json','RETIREMENT_RECEIPT.json'}:
+                pass
+            elif len(parts)==2 and parts[0]=='points' and path.name in {k+'.json' for k in receipt['keep']}:
+                if path.read_bytes()!=(repo/'points'/path.name).read_bytes():
+                    raise ValueError('verification point differs')
+            elif len(parts)==3 and parts[0] in ('blobs','chunks') and len(parts[2])==64 and parts[1]==parts[2][:2]:
+                original=_safe(repo.joinpath(*parts))
+                if not path.samefile(original):
+                    from .history import sha_file
+                    if sha_file(path,cancelled)!=sha_file(original,cancelled):
+                        raise ValueError('verification payload differs')
+            else:raise ValueError('unknown verification file')
+            files.append((path,_fingerprint(path)))
+        files.sort(key=lambda item:item[0].name in ('OWNER.json','COMPACTION_RECEIPT.json'))
+        for path,before in files:
+            if cancelled() and path.name not in ('OWNER.json','COMPACTION_RECEIPT.json'):
+                raise InterruptedError('verification cleanup cancelled')
+            if _fingerprint(path)!=before:raise ValueError('verification file changed')
+            path.unlink()
+        for folder,dirs,names in os.walk(candidate,topdown=False):Path(folder).rmdir()
+        marker.unlink()
+
+
 def recover(repo,*,cancelled=lambda:False):
     """Startup recovery rolls back uncommitted switches, never deletes payloads."""
     repo=_safe(repo);path=_journal(repo)
-    if not path.exists():return _resume_cleanup(repo,cancelled=cancelled)
+    if not path.exists():
+        if _verification_marker(repo).exists():
+            try:_discard_interrupted_verification(repo,cancelled=cancelled)
+            except InterruptedError:raise
+            except (OSError,ValueError,KeyError,TypeError) as exc:
+                return {'state':'clean','cleanup_pending':True,'error':str(exc)}
+        return _resume_cleanup(repo,cancelled=cancelled)
     # Recovery needs the same OS lock, but lease deliberately refuses a journal.
     # Permit this one scoped entry by checking the journal only after acquisition.
     with _recovery_lease(repo,cancelled=cancelled):
@@ -551,13 +630,22 @@ def compact(repo,*,cancelled=lambda:False,progress=lambda phase,count:None):
     from .backup import verify_point
     repo=Path(repo).resolve();candidate=repo.parent/('.'+repo.name+'.compact-'+uuid.uuid4().hex)
     _dedicated(repo)
+    if _verification_marker(repo).exists():
+        _discard_interrupted_verification(repo,cancelled=cancelled)
     pending=_resume_cleanup(repo,cancelled=cancelled)
     if pending.get('requires_acceptance') or pending.get('cleanup_pending'):
         raise ValueError('previous generation requires acceptance or cleanup before another compaction')
     required=(repo/'blocks.sqlite').stat().st_size if (repo/'blocks.sqlite').exists() else 0
-    if shutil.disk_usage(repo).free<required*1.1+256*1024**2:raise OSError('insufficient free space for an independent repository generation')
+    minimum=required*1.1+256*1024**2
+    free=shutil.disk_usage(repo).free
+    if free<minimum:
+        gib=1024**3
+        raise OSError('insufficient free space for an independent repository generation · '
+                      f'{repo.drive or repo.anchor} 盘整理需要 {minimum/gib:.2f} GiB，当前可用 {free/gib:.2f} GiB，'
+                      f'还差 {(minimum-free)/gib:.2f} GiB。')
     try:
         receipt=rebuild(repo,candidate,cancelled=cancelled,progress=progress)
+        _remember_verification(repo,candidate)
         for index,identity in enumerate(receipt['keep'],1):
             verify_point(candidate,identity,cancelled=cancelled);progress('files_verified',index)
     except BaseException:
@@ -569,8 +657,10 @@ def compact(repo,*,cancelled=lambda:False,progress=lambda phase,count:None):
                 if _fingerprint(path)!=before:raise ValueError('incomplete build changed before cleanup')
                 path.unlink()
             for folder,dirs,names in os.walk(candidate,topdown=False):Path(folder).rmdir()
+            _verification_marker(repo).unlink(missing_ok=True)
         raise
     result=switch(repo,candidate,cancelled=cancelled,retire_after_verification=True)
+    _verification_marker(repo).unlink(missing_ok=True)
     result['cleanup']=discard_old(repo,result['old'],cancelled=cancelled)
     result['verification']=receipt
     return result
