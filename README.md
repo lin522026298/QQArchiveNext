@@ -6,7 +6,7 @@ Windows QQ 聊天归档工具：本地持续采集、历史记录统一浏览、
 
 ## 下载与首次使用
 
-从 [v1.1.5.1 Release](https://github.com/lin522026298/QQArchiveNext/releases/tag/v1.1.5.1) 下载 **QQArchiveNext-1.1.5.1-Windows-x64.zip** 和 SHA256SUMS.txt，核对 SHA-256 后完整解压。需要 Windows x64、.NET Framework 4.8 和 Microsoft WebView2 Runtime；运行便携程序不需要安装 Python。
+从 [v1.1.6 Release](https://github.com/lin522026298/QQArchiveNext/releases/tag/v1.1.6) 下载 **QQArchiveNext-1.1.6-Windows-x64.zip** 和 SHA256SUMS.txt，核对 SHA-256 后完整解压。需要 Windows x64、.NET Framework 4.8 和 Microsoft WebView2 Runtime；运行便携程序不需要安装 Python。
 
 **程序包不含任何聊天、账号数据或源密钥。** 双击 QQArchiveNext.exe，可选择已有档案或自己的完整迁移包。已有迁移包的 Start.cmd 可打开图形验证、恢复助手。恢复写新目录，默认执行完整文件和记录校验。
 
@@ -72,3 +72,7 @@ GPL-3.0。第三方许可和对应源码随包保留，详见 [第三方来源](
 ## 1.1.5.1 整理告警与中断恢复
 
 备份仓整理成功后自动解除旧告警，保留诊断记录。整理临时空间不足时显示盘符、所需空间和缺口，连续失败至少 3 次且持续 2 小时才升级提醒。实际写满磁盘仍按重要故障处理。新增验证阶段中断记录，重启时仅清理通过来源、身份与文件核对的临时副本。
+
+## 1.1.6 公告检索与附件核验
+
+支持按 QQ 群公告正文和文件名检索，限定会话后再分页。补充媒体缺失原因，明确区分预览、候选与原件，支持按指定消息校验并补入本地下载的附件。修复媒体巡检遗漏截短文件的问题。 [查看维护说明](docs/qq-completeness.md)
