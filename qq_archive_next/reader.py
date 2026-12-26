@@ -191,7 +191,14 @@ class NextArchiveStore(ArchiveStore):
         if not messages:return []
         ids=[message.msg_id for message in messages]
         versions={r[0]:r[1] for r in self.message_connection.execute('SELECT id,version_id FROM current_message NOT INDEXED WHERE id IN ('+','.join('?' for _ in ids)+')',ids)}
-        return [replace(message,content=self.catalog.normalized(versions[message.msg_id]).get('content') or '') for message in messages]
+        from .supplement import extra
+        result=[]
+        for message in messages:
+            data=self.catalog.normalized(versions[message.msg_id])
+            addition=extra(data) if data.get('msg_type') in (3,11) else ''
+            text='\n'.join(filter(None,(message.text,addition))) if addition else message.text
+            result.append(replace(message,text=text,content=data.get('content') or ''))
+        return result
 
     def media_for_messages(self,source_table,messages):
         from .media import links
@@ -305,11 +312,22 @@ class NextArchiveStore(ArchiveStore):
             timestamp=target[0]
             earlier=self._message_query(conversation,before=(timestamp,msg_id),limit=limit//2)
             later=self._message_query(conversation,after=(timestamp,msg_id-1),limit=limit-len(earlier))
-            return earlier+later
-    def search(self,*args,**kwargs):
-        with self._snapshot():return super().search(*args,**kwargs)
+            return earlier+later if any(m.msg_id==msg_id for m in later) else []
+    def search(self,query,*args,conversation=None,**kwargs):
+        from .supplement import matches
+        with self._snapshot():
+            if len(query.strip())<2:return []
+            self._scope=conversation
+            self._extra=matches(self.catalog,self.manifest_path.parent,query.strip(),kwargs.get('cancelled'))
+            try:return super().search(query,*args,**kwargs)
+            finally:self._scope=None;self._extra='[]'
 
     def _search_rows(self,source_table,qq_column,uid_column,phrase,row_limit):
+        scope='';filters=[]
+        if self._scope:
+            if self._scope.source_table!=source_table:return []
+            clause,filters=self._conversation_clause(self._scope,'c.')
+            scope=' AND '+clause.replace(qq_column,'chat_qq').replace(uid_column,'chat_uid')
         parameters=[]
         expression=sql_text_expression('p')
         if len(phrase)>=3 and '\0' not in phrase:
@@ -325,15 +343,22 @@ class NextArchiveStore(ArchiveStore):
               (SELECT DISTINCT body_id FROM current_message INDEXED BY current_body WHERE account_key=?) b
               CROSS JOIN content_payload p ON p.id=b.body_id'''
             parameters.append(self.catalog_account_key)
-        parameters.extend((phrase,self.catalog_account_key,'c2c' if source_table=='c2c_messages' else 'group',row_limit))
+        kind='c2c' if source_table=='c2c_messages' else 'group'
+        parameters.extend((phrase,self.catalog_account_key,kind,*filters,self._extra,self.catalog_account_key,kind,*filters,row_limit))
         # Materialize the small, already-matched body set before joining messages.
         # Otherwise SQLite can decode all message bodies before applying ID IN.
         return list(self.message_connection.execute(f'''WITH candidates AS MATERIALIZED ({candidates}),
           matched AS MATERIALIZED (SELECT id,text FROM candidates WHERE instr(lower(text),lower(?))>0)
-          SELECT c.id AS msg_id,c.timestamp,c.direction,c.sender_qq,c.sender_uid,b.text,
+          SELECT * FROM (SELECT c.id AS msg_id,c.timestamp,c.direction,c.sender_qq,c.sender_uid,b.text,
             c.chat_qq,c.chat_uid FROM matched b CROSS JOIN current_message c INDEXED BY current_body
-            ON c.account_key=? AND c.body_id=b.id WHERE c.kind=?
-          ORDER BY c.timestamp DESC,c.id DESC LIMIT ?''',parameters))
+            ON c.account_key=? AND c.body_id=b.id WHERE c.kind=?{scope}
+          UNION ALL
+          SELECT c.id,c.timestamp,c.direction,c.sender_qq,c.sender_uid,json_extract(j.value,'$[1]'),c.chat_qq,c.chat_uid
+          FROM json_each(?) j CROSS JOIN raw_version r ON r.id=json_extract(j.value,'$[0]')
+          CROSS JOIN message_head h ON h.source_id=r.source_id AND h.source_table=r.source_table AND h.row_key=r.row_key
+          CROSS JOIN current_message c ON c.id=h.published_id AND c.version_id=r.id
+          WHERE c.account_key=? AND c.kind=?{scope} AND c.body_id NOT IN (SELECT id FROM matched))
+          ORDER BY timestamp DESC,msg_id DESC LIMIT ?''',parameters))
 
     def observations(self,published_id):
         with self._snapshot():

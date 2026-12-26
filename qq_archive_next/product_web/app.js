@@ -156,18 +156,18 @@ async function search(){
 function openInspector(title){$('inspector-title').textContent=title;$('inspector-content').replaceChildren();if(!$('inspector').open)$('inspector').showModal();return $('inspector-content');}
 async function inspectRaw(item){const values=await call('observations',{account:account(),msg_id:item.msg_id});const content=openInspector('来源与版本 · '+item.msg_id);content.append(el('p','每个版本保留原生字段和采集信息；历史来源与媒体关联按原始资料展示。'),el('pre',JSON.stringify(values,null,2)));}
 async function inspectMedia(item,voice){
-  const links=await call('media',{account:account(),source_table:item.source_table,msg_id:item.msg_id,voice});const content=openInspector('媒体关联 · '+item.msg_id);
-  if(!links.length)content.append(el('p','此消息没有可识别的媒体关联。原生内容仍可在来源与版本中查看。'));
+  const {items:links,reason}=await call('media',{account:account(),source_table:item.source_table,msg_id:item.msg_id,voice,diagnostics:true});const content=openInspector('媒体关联 · '+item.msg_id);
+  if(!links.length)content.append(el('p',({wrong_message_table:'消息类型与所选会话不符',message_not_in_account:'本账号未找到该消息',media_metadata_unresolved:'未解析出媒体元数据，请查看来源与版本。'})[reason]||'未识别出媒体段，请查看来源与版本。'));
   for(const link of links){
     const box=el('div',undefined,'media-item');box.append(el('strong',link.filename||link.media_type||'媒体'),el('p',link.verification+' · '+(link.note||''),'muted'));
-    const asset=link.playable||link.primary||link.preview||link.candidate;
+    const asset=[link.playable,link.primary,link.preview,link.candidate].find(a=>a?.url);
     if(asset&&asset.url){
       const mime=asset.detected_mime||'';let player;
       if(mime.startsWith('image/')&&mime!=='image/svg+xml'){player=el('img');player.alt=link.filename||'聊天图片';player.loading='lazy';}
       else if(mime.startsWith('video/')){player=el('video');player.controls=true;player.preload='metadata';}
       else if(mime.startsWith('audio/')){player=el('audio');player.controls=true;player.preload='metadata';}
       if(player){player.src=asset.url;box.append(player);}
-      const download=el('a','下载媒体副本');download.href=asset.url;download.download=link.filename||asset.original_name||'media';box.append(download,el('div',asset.archive_relative||'','muted'));
+      const preview=asset===link.preview,candidate=asset===link.candidate;const download=el('a',preview?'下载预览（非原件）':candidate?'下载候选（未确认）':'下载媒体副本');download.href=asset.url;download.download=preview?'preview-'+(asset.original_name||'image'):link.filename||asset.original_name||'media';box.append(download,el('div',asset.archive_relative||'','muted'));
     }else box.append(el('p','关联已保留，文件当前不可用。','muted'));
     if(link.voice_url){const audio=el('audio');audio.controls=true;audio.src=link.voice_url;box.append(audio);}
     if(!voice&&(link.media_type==='voice'||link.media_type==='audio'||/silk|语音/i.test((asset?.detected_mime||'')+' '+(link.filename||'')))){const convert=el('button','转换并播放语音');convert.addEventListener('click',attempt(()=>inspectMedia(item,true)));box.append(convert);}

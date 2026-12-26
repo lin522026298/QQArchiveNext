@@ -370,7 +370,7 @@ class Product:
         if operation=='search':
             limit=int(args.get('limit',100));offset=int(args.get('offset',0))
             if not 1<=limit<=200 or not 0<=offset<=100000:raise ValueError('invalid search page')
-            hits=store.search(str(args.get('query','')),limit=limit,offset=offset,cancelled=cancelled)
+            hits=store.search(str(args.get('query','')),conversation=self._conversation(store,args['conversation']) if args.get('conversation') else None,limit=limit,offset=offset,cancelled=cancelled)
             return [json_value(dataclasses.asdict(h)|{'msg_id':str(h.msg_id),'conversation':conversation_value(h.conversation)}) for h in hits]
         if operation=='media':
             table=args.get('source_table')
@@ -380,12 +380,22 @@ class Product:
             links=store.media_for_messages(table,messages)
             values=[]
             for link in links.get(int(args['msg_id']),[]):
-                value=json_value(link)
+                value=json_value(link);value['msg_id']=str(link.msg_id)
                 if args.get('voice') and link.media_type=='voice' and link.primary and link.primary.path:
                     from .media import voice_wav
                     wav=voice_wav(self.root,link.primary.path,cancelled=cancelled)
                     value['voice_path']=str(wav)
                 values.append(value)
+            if args.get('diagnostics'):
+                reason=None
+                if not values:
+                    target=store.message_connection.execute('SELECT kind,msg_type FROM current_message WHERE account_key=? AND id=?',
+                        (store.catalog_account_key,int(args['msg_id']))).fetchone()
+                    if not target:reason='message_not_in_account'
+                    elif target[0]+'_messages'!=table:reason='wrong_message_table'
+                    elif target[1] in (3,7):reason='media_metadata_unresolved'
+                    else:reason='no_recognized_media_segment'
+                return {'items':values,'reason':reason}
             return values
         limit=int(args.get('limit',200))
         if not 1<=limit<=200:raise ValueError('invalid page size')

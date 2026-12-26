@@ -51,6 +51,31 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(self.reader.observations(hits[0].msg_id)[0]['source_id'],'source')
         self.catalog.verify()
 
+    def test_supplement_incremental_revert_and_scoped_page(self):
+        import base64
+        text='公告正文选课'
+        meta={'app':'com.tencent.mannounce','meta':{'mannounce':{'text':base64.b64encode(text.encode()).decode()}}}
+        card=json.dumps({'segments':[{'fwd_meta':json.dumps(meta)}]})
+        def change(value,kind):
+            with closing(sqlite3.connect(self.input)) as db:
+                db.execute("UPDATE c2c_messages SET text=NULL,msg_type=?,content=?,peer_qq=789,peer_uid='other' WHERE msg_id=1",(kind,value))
+                db.commit()
+            self.catalog.import_sqlite(self.input,**self.args)
+        self.assertFalse(self.reader.search(text))
+        change(card,11)
+        conv=self.reader.conversations('789')[0]
+        hit=self.reader.search(text,conversation=conv)[0]
+        self.assertEqual(self.reader.latest_messages(conv)[0].text,text)
+        self.assertFalse(self.reader.search(text,conversation=self.reader.conversations('456')[0]))
+        self.assertFalse(self.reader.messages_around(self.reader.conversations('456')[0],hit.msg_id))
+        change(json.dumps({'filename':'研究新计划.pdf'}),3)
+        self.assertFalse(self.reader.search(text))
+        self.assertEqual(len(self.reader.search('研究新',conversation=conv,limit=1)),1)
+        self.assertFalse(self.reader.search('研究新',conversation=conv,limit=1,offset=1))
+        change(card,11)
+        self.assertEqual(self.reader.search(text)[0].msg_id,hit.msg_id)
+        self.catalog.verify()
+
     def test_group_name_and_number_open_same_account_conversation(self):
         with closing(sqlite3.connect(self.input)) as db:
             db.execute('''CREATE TABLE group_messages(

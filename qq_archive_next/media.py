@@ -88,6 +88,8 @@ def connect(root,*,readonly=False):
           CREATE TABLE IF NOT EXISTS observation(id INTEGER PRIMARY KEY,source_id TEXT NOT NULL,account_key TEXT NOT NULL,source_relative TEXT NOT NULL,
             sha256 TEXT NOT NULL REFERENCES asset(sha256),cache_class TEXT NOT NULL,observed REAL NOT NULL,UNIQUE(source_id,source_relative,sha256));
           CREATE INDEX IF NOT EXISTS observation_account ON observation(account_key,sha256);
+          CREATE INDEX IF NOT EXISTS thumb_name ON observation(account_key,lower(substr(source_relative,-40)))
+            WHERE cache_class='image_thumbnail_candidate';
           CREATE TABLE IF NOT EXISTS head(source_id TEXT NOT NULL,source_relative TEXT NOT NULL,observation_id INTEGER NOT NULL REFERENCES observation(id),
             signature TEXT NOT NULL,PRIMARY KEY(source_id,source_relative)) WITHOUT ROWID;
           CREATE TRIGGER IF NOT EXISTS asset_no_update BEFORE UPDATE ON asset BEGIN SELECT RAISE(ABORT,'immutable asset');END;
@@ -129,8 +131,10 @@ def capture_media(root,source,*,cancelled=lambda:False,full=False):
                     try:stat=path.stat()
                     except OSError:unavailable+=1;continue
                     signature=repr((stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns))
-                    known=db.execute('SELECT h.signature,a.relative FROM head h JOIN observation o ON o.id=h.observation_id JOIN asset a ON a.sha256=o.sha256 WHERE h.source_id=? AND h.source_relative=?',(source['id'],relative)).fetchone()
-                    if not full and known and known['signature']==signature and _inside_resolved(root,known['relative']).is_file():unchanged+=1;continue
+                    known=db.execute('SELECT h.signature,a.relative,a.byte_count FROM head h JOIN observation o ON o.id=h.observation_id JOIN asset a ON a.sha256=o.sha256 WHERE h.source_id=? AND h.source_relative=?',(source['id'],relative)).fetchone()
+                    if not full and known and known['signature']==signature:
+                        obj=_inside_resolved(root,known['relative'])
+                        if obj.is_file() and obj.stat().st_size==known['byte_count']:unchanged+=1;continue
                     partial=root/'objects'/('.'+uuid.uuid4().hex+'.partial');partial.parent.mkdir(parents=True,exist_ok=True)
                     try:
                         sha=hashlib.sha256();md5=hashlib.md5();header=b'';size=0
@@ -177,6 +181,19 @@ def links(root,account,items):
                   WHERE o.account_key=? AND a.md5 IN ('''+','.join('?' for _ in batch)+')',(account,*batch)):
                     asset=Asset(row['id'],'raw_cache',row['relative'],row['md5'],row['mime'],row['cache_class'],row['source_relative'])
                     assets_by_md5[row['md5']].append(asset);assets_by_id[row['id']]=asset;asset_rows[row['id']]=row
+        thumbs={}
+        if db:
+            names={s['primary_md5']+'_720.jpg' for _,_,s in parsed if s['media_type']=='image'
+                   and len(s['primary_md5'])==32 and not assets_by_md5.get(s['primary_md5'])}
+            for offset in range(0,len(names),400):
+                batch=sorted(names)[offset:offset+400]
+                sql='''SELECT o.id,o.cache_class,o.source_relative,a.* FROM observation o CROSS JOIN asset a ON a.sha256=o.sha256
+                  WHERE o.account_key=? AND o.cache_class='image_thumbnail_candidate' AND a.mime='image/jpeg'
+                  AND lower(substr(o.source_relative,-40)) IN ('''+','.join('?' for _ in batch)+') ORDER BY o.id DESC'
+                for row in db.execute(sql,(account,*batch)):
+                    name=Path(row['source_relative']).name.lower()
+                    if name in names and inside(root,row['relative']).is_file():
+                        thumbs.setdefault(name,row['id']);asset_rows[row['id']]=row
         def view(identity):
             if identity is None:return None
             row=asset_rows[identity];path=inside(root,row['relative'])
@@ -186,11 +203,15 @@ def links(root,account,items):
             decision=decide(segment,assets_by_md5,assets_by_id)
             primary=view(decision.primary_asset_id);playable=view(decision.playable_asset_id)
             note=decision.note
+            preview=view(decision.preview_asset_id)
+            if not primary and not preview and segment['media_type']=='image':
+                preview=view(thumbs.get(segment['primary_md5']+'_720.jpg'))
+                if preview:note+=' · 仅预览，按同账号 Thumb 文件名关联，未验证为原图'
             if segment['media_type']=='voice' and primary:
                 # Conversion belongs to the explicit play action, not pagination.
                 playable=primary
             result[identity].append(MediaLink(table,identity,segment['segment_index'],segment['media_type'],decision.role,decision.verification,
-              note,segment['filename'],primary,view(decision.preview_asset_id),playable,view(decision.candidate_asset_id)))
+              note,segment['filename'],primary,preview,playable,view(decision.candidate_asset_id)))
         return dict(result)
     finally:
         if db:db.close()
